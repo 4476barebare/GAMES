@@ -2,7 +2,8 @@
  * llm.js
  * Gemini API 通信・Structured Outputs（チー赤5識別/ポン/カン対応）
  * ・座席別APIキーは storage.js から通信時のみ取得（gameState には保持しない）
- * ・APIトークン／クォータ超過・認証エラー時は該当席をその半荘のみ自動で内蔵簡易AIへ切替
+ * ・通信タイムアウト（12秒）＋ HTTP 503/混雑連続（2回）や上限・認証エラー時は自動で内蔵AIへ切替
+ * ・旧モデル gemini-2.5-flash 指定時は自動で後継の gemini-3.5-flash-lite へ正規化
  * ・内蔵AI／Gemini API ともに各NPCキャラクターの口調と思考イメージで出力
  */
 
@@ -11,6 +12,34 @@ import { getLegalActions, chooseFallbackAction } from "./engine.js";
 import { buildTurnPromptMarkdown } from "./markdown.js";
 import { getSeatApiKey } from "./storage.js";
 import { buildNpcBuiltinResponse, buildNpcFallbackErrorResponse } from "./npc.js";
+
+const API_TIMEOUT_MS = 12000;
+const MAX_CONSECUTIVE_TRANSIENT_ERRORS = 2;
+
+const DEPRECATED_MODEL_MAP = {
+  "gemini-2.5-flash": "gemini-3.5-flash-lite",
+  "gemini-2.5-pro": "gemini-3.8-flash"
+};
+
+// 同一半荘内での連続混雑エラー回数および自動切替記録（オンライン競合リトライ時の再発防止）
+const consecutiveTransientErrors = new Map();
+const forcedBuiltinReasons = new Map();
+
+export function resetLlmSessionState() {
+  consecutiveTransientErrors.clear();
+  forcedBuiltinReasons.clear();
+}
+
+export function normalizeGeminiModelId(modelId) {
+  const raw = String(modelId || "builtin").trim();
+  if (!raw) return "builtin";
+  return DEPRECATED_MODEL_MAP[raw] || raw;
+}
+
+function getSeatRuntimeKey(state, seatIndex) {
+  const p = state?.players?.[seatIndex];
+  return `${state?.roomId || "local"}:${seatIndex}:${p?.id || ""}`;
+}
 
 const RESPONSE_SCHEMA = {
   type: "OBJECT",
@@ -90,30 +119,54 @@ function matchLegalAction(legalActions, rawDecision) {
   return null;
 }
 
-function classifyQuotaOrAuthError(status, errText) {
+function classifyApiError(status, errText) {
   const body = String(errText || "");
   const isQuotaPattern =
     /RESOURCE_EXHAUSTED|QUOTA|RATE_LIMIT|INSUFFICIENT_QUOTA|BILLING|TOKEN.*LIMIT|EXCEEDED/i.test(
       body
     );
-  const isAuthPattern = /API_KEY_INVALID|INVALID_ARGUMENT.*API.?KEY|PERMISSION_DENIED|UNAUTHENTICATED/i.test(
+  const isAuthPattern =
+    /API_KEY_INVALID|INVALID_ARGUMENT.*API.?KEY|PERMISSION_DENIED|UNAUTHENTICATED/i.test(
+      body
+    );
+  const isModelNotFoundPattern = /NOT_FOUND|MODEL.*NOT.*FOUND|DEPRECATED|NO LONGER AVAILABLE/i.test(
+    body
+  );
+  const isOverloadPattern = /HIGH DEMAND|OVERLOADED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED/i.test(
     body
   );
 
   if (status === 429 || status === 402 || isQuotaPattern) {
     return {
       shouldSwitchToBuiltin: true,
+      isTransient: false,
       shortReason: `HTTP ${status} / APIトークン・クォータ上限到達`
     };
   }
   if (status === 401 || status === 403 || isAuthPattern) {
     return {
       shouldSwitchToBuiltin: true,
+      isTransient: false,
       shortReason: `HTTP ${status} / APIキー認証・権限エラー`
+    };
+  }
+  if (status === 404 || isModelNotFoundPattern) {
+    return {
+      shouldSwitchToBuiltin: true,
+      isTransient: false,
+      shortReason: `HTTP ${status} / 指定モデル利用不可`
+    };
+  }
+  if (status === 500 || status === 502 || status === 503 || status === 504 || isOverloadPattern) {
+    return {
+      shouldSwitchToBuiltin: false,
+      isTransient: true,
+      shortReason: `HTTP ${status} / モデル混雑・一時障害`
     };
   }
   return {
     shouldSwitchToBuiltin: false,
+    isTransient: false,
     shortReason: `HTTP ${status}`
   };
 }
@@ -140,24 +193,53 @@ async function callGeminiEndpoint({ apiKey, model, systemPrompt, userPrompt }) {
     }
   };
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+
+  let res;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+  } catch (fetchErr) {
+    clearTimeout(timeoutId);
+    if (fetchErr && fetchErr.name === "AbortError") {
+      const err = new Error(`Gemini API Timeout (${Math.round(API_TIMEOUT_MS / 1000)}秒超過)`);
+      err.shouldSwitchToBuiltin = false;
+      err.isTransient = true;
+      err.shortReason = `応答タイムアウト(${Math.round(API_TIMEOUT_MS / 1000)}秒)`;
+      throw err;
+    }
+    const err = new Error(`Gemini Network Error: ${fetchErr?.message || fetchErr}`);
+    err.shouldSwitchToBuiltin = false;
+    err.isTransient = true;
+    err.shortReason = "ネットワーク通信エラー";
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 
   if (!res.ok) {
     const errText = await res.text();
-    const classified = classifyQuotaOrAuthError(res.status, errText);
+    const classified = classifyApiError(res.status, errText);
     const err = new Error(`Gemini API Error (${res.status}): ${errText.slice(0, 140)}`);
     err.shouldSwitchToBuiltin = classified.shouldSwitchToBuiltin;
+    err.isTransient = classified.isTransient;
     err.shortReason = classified.shortReason;
     throw err;
   }
 
   const data = await res.json();
   const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!text) throw new Error("Gemini API returned empty content");
+  if (!text) {
+    const err = new Error("Gemini API returned empty content");
+    err.isTransient = true;
+    err.shortReason = "空レスポンス";
+    throw err;
+  }
 
   return JSON.parse(text);
 }
@@ -184,16 +266,30 @@ function buildBuiltinDecision(state, seatIndex, prefixNote = "") {
 export async function decideAiMove({ state, seatIndex, apiKeySeatIndex, baseRulesMd, personaPrompt }) {
   const player = state.players[seatIndex];
   const legalActions = getLegalActions(state, seatIndex);
-  const model = player.aiConfig?.model || "builtin";
+  const model = normalizeGeminiModelId(player.aiConfig?.model || "builtin");
+  const seatKey = getSeatRuntimeKey(state, seatIndex);
 
-  if (player.aiConfig?.fallbackActive) {
-    return buildBuiltinDecision(state, seatIndex, "[API上限切替中]");
+  if (player.aiConfig?.fallbackActive || forcedBuiltinReasons.has(seatKey)) {
+    return buildBuiltinDecision(state, seatIndex, "[内蔵切替中]");
   }
 
   const keyTargetSeat = Number.isInteger(apiKeySeatIndex) ? apiKeySeatIndex : seatIndex;
   const effectiveApiKey = getSeatApiKey(keyTargetSeat);
   if (!effectiveApiKey || model === "builtin") {
     return buildBuiltinDecision(state, seatIndex);
+  }
+
+  // 合法手が1択のみ（リーチ中のツモ切り等）はAPIを叩かず即実行して速度向上＆枠節約
+  if (legalActions.length === 1) {
+    const onlyAct = legalActions[0];
+    const npcResp = buildNpcBuiltinResponse(state, seatIndex, onlyAct);
+    return {
+      actionObj: onlyAct,
+      thought: npcResp.thought,
+      talk: npcResp.talk,
+      switchedToBuiltin: false,
+      switchReason: ""
+    };
   }
 
   const customRule = player.aiConfig?.customPrompt
@@ -212,6 +308,7 @@ export async function decideAiMove({ state, seatIndex, apiKeySeatIndex, baseRule
     });
     const valid1 = matchLegalAction(legalActions, decision1);
     if (valid1) {
+      consecutiveTransientErrors.set(seatKey, 0);
       return {
         actionObj: valid1,
         thought: decision1.thought || "",
@@ -231,6 +328,7 @@ export async function decideAiMove({ state, seatIndex, apiKeySeatIndex, baseRule
     });
     const valid2 = matchLegalAction(legalActions, decision2);
     if (valid2) {
+      consecutiveTransientErrors.set(seatKey, 0);
       return {
         actionObj: valid2,
         thought: decision2.thought || "",
@@ -246,8 +344,20 @@ export async function decideAiMove({ state, seatIndex, apiKeySeatIndex, baseRule
     const fallback = chooseFallbackAction(state, seatIndex);
     const personaId = player.aiConfig?.personaId || "digital_balanced";
 
-    if (err.shouldSwitchToBuiltin) {
-      const reason = err.shortReason || "API上限到達";
+    let shouldSwitch = Boolean(err.shouldSwitchToBuiltin);
+    let reason = err.shortReason || "APIエラー";
+
+    if (!shouldSwitch && err.isTransient) {
+      const nextCount = (consecutiveTransientErrors.get(seatKey) || 0) + 1;
+      consecutiveTransientErrors.set(seatKey, nextCount);
+      if (nextCount >= MAX_CONSECUTIVE_TRANSIENT_ERRORS) {
+        shouldSwitch = true;
+        reason = `${reason}（${nextCount}回連続）`;
+      }
+    }
+
+    if (shouldSwitch) {
+      forcedBuiltinReasons.set(seatKey, reason);
       const errResp = buildNpcFallbackErrorResponse(personaId, "quota", reason);
       return {
         actionObj: fallback,
@@ -258,7 +368,7 @@ export async function decideAiMove({ state, seatIndex, apiKeySeatIndex, baseRule
       };
     }
 
-    const errResp = buildNpcFallbackErrorResponse(personaId, "error", err.message);
+    const errResp = buildNpcFallbackErrorResponse(personaId, "error", err.shortReason || err.message);
     return {
       actionObj: fallback,
       thought: errResp.thought,

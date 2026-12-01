@@ -11,7 +11,7 @@ import {
   applyAction
 } from "./engine.js";
 import { buildTurnPromptMarkdown } from "./markdown.js";
-import { decideAiMove } from "./llm.js";
+import { decideAiMove, normalizeGeminiModelId, resetLlmSessionState } from "./llm.js";
 import {
   loadSettings,
   saveSettings,
@@ -127,7 +127,8 @@ function pushLog(text) {
 function buildSeatDisplayName(seatCfg) {
   const profile = getNpcProfile(seatCfg.personaId);
   const hasSeatKey = Boolean((seatCfg.apiKey || "").trim());
-  const isBuiltin = seatCfg.model === "builtin" || !hasSeatKey;
+  const normModel = normalizeGeminiModelId(seatCfg.model);
+  const isBuiltin = normModel === "builtin" || !hasSeatKey;
   return isBuiltin ? profile.characterName : `${profile.characterName}(AI)`;
 }
 
@@ -162,6 +163,7 @@ async function startNewOfflineMatch() {
   thinkingSeat = null;
   selectedTileId = null;
   resetAllSpeechBubbles();
+  resetLlmSessionState();
   clearMatchSession();
 
   const resModal = document.getElementById("result-modal");
@@ -185,7 +187,7 @@ async function startNewOfflineMatch() {
       hostConfigSeat: idx,
       aiConfig: {
         provider: "gemini",
-        model: sCfg.model,
+        model: normalizeGeminiModelId(sCfg.model),
         personaId: sCfg.personaId,
         customPrompt: sCfg.customPrompt,
         fallbackActive: false,
@@ -469,15 +471,23 @@ async function resolveConsecutiveAiMovesOnState(
 
 async function runOnlineAiBatchCommit(token) {
   if (!isOnlineMode || !isOnlineHost() || isProcessing || !gameState || gameState.status !== "playing") {
-    return;
+    return { committed: false, failed: false };
   }
-  if (findNextAiSeat(gameState) === null) return;
+  if (findNextAiSeat(gameState) === null) return { committed: false, failed: false };
 
   isProcessing = true;
+  let committed = false;
+  let failed = false;
+  let needResync = false;
+
   try {
     for (let attempt = 0; attempt < 4; attempt++) {
-      if (token !== loopToken || !gameState || gameState.status !== "playing") return;
-      if (findNextAiSeat(gameState) === null) return;
+      if (token !== loopToken || !gameState || gameState.status !== "playing") {
+        return { committed: false, failed: false };
+      }
+      if (findNextAiSeat(gameState) === null) {
+        return { committed: false, failed: false };
+      }
 
       const baseState = structuredClone(gameState);
       const baseLogs = [...gameLogs];
@@ -486,7 +496,9 @@ async function runOnlineAiBatchCommit(token) {
       const batch = await resolveConsecutiveAiMovesOnState(baseState, baseLogs, token, {
         visualStepMs: attempt === 0 ? 110 : 0
       });
-      if (batch.aborted || batch.steps === 0) return;
+      if (batch.aborted || batch.steps === 0) {
+        return { committed: false, failed: false };
+      }
 
       const res = await gasSync.updateState({
         roomId: currentRoom.roomId,
@@ -497,7 +509,8 @@ async function runOnlineAiBatchCommit(token) {
 
       if (res.status === "ok" && res.room) {
         applySyncedRoomSnapshot(res.room, { triggerLoop: false });
-        return;
+        committed = true;
+        return { committed: true, failed: false };
       }
 
       if (res.status === "conflict" && res.room) {
@@ -511,13 +524,24 @@ async function runOnlineAiBatchCommit(token) {
 
       throw new Error(res.message || "AIバッチ同期エラーが発生しました");
     }
+
+    failed = true;
+    needResync = true;
   } catch (err) {
     console.warn("Online AI batch failed:", err);
-    await pollOnlineRoomOnce(true);
+    failed = true;
+    needResync = true;
   } finally {
     thinkingSeat = null;
     isProcessing = false;
   }
+
+  // isProcessing 解放後に最新状態を強制再取得（無限高速リトライを防止）
+  if (needResync && token === loopToken) {
+    refreshUI();
+    await pollOnlineRoomOnce(true);
+  }
+  return { committed, failed };
 }
 
 async function handlePlayerAction(seatIndex, actionObj, meta = {}, token = loopToken) {
@@ -525,6 +549,7 @@ async function handlePlayerAction(seatIndex, actionObj, meta = {}, token = loopT
   if (isProcessing || !gameState || gameState.status !== "playing") return;
   isProcessing = true;
   selectedTileId = null;
+  let needOnlineResync = false;
 
   try {
     if (!isOnlineMode) {
@@ -609,12 +634,19 @@ async function handlePlayerAction(seatIndex, actionObj, meta = {}, token = loopT
   } catch (err) {
     console.warn("Action failed:", err);
     if (isOnlineMode) {
+      needOnlineResync = true;
       alert(`操作を反映できませんでした: ${err.message}`);
-      await pollOnlineRoomOnce(true);
     }
   } finally {
     thinkingSeat = null;
     isProcessing = false;
+  }
+
+  // エラー時は isProcessing 解放後に最新盤面を再取得して復旧
+  if (needOnlineResync) {
+    refreshUI();
+    await pollOnlineRoomOnce(true);
+    return;
   }
 
   await stepGameLoop(token);
@@ -657,8 +689,22 @@ async function stepGameLoop(token) {
   if (isOnlineMode) {
     if (!isOnlineHost()) return;
     if (findNextAiSeat(gameState) !== null) {
-      await runOnlineAiBatchCommit(token);
-      if (token === loopToken && gameState && gameState.status === "playing") {
+      const batchResult = await runOnlineAiBatchCommit(token);
+      if (batchResult.failed) {
+        // 送信失敗時は即座に再帰せず、少し待ってから1回だけ再試行（ポーリング側でも自動復旧）
+        setTimeout(() => {
+          if (token === loopToken && isOnlineMode && isOnlineHost() && !isProcessing) {
+            stepGameLoop(token);
+          }
+        }, 1800);
+        return;
+      }
+      if (
+        batchResult.committed &&
+        token === loopToken &&
+        gameState &&
+        gameState.status === "playing"
+      ) {
         await stepGameLoop(token);
       }
     }
@@ -671,27 +717,37 @@ async function stepGameLoop(token) {
   thinkingSeat = targetSeat;
   refreshUI();
 
+  let decision = null;
   const aiPlayer = gameState.players[targetSeat];
-  const apiKeySeat = aiPlayer.hostConfigSeat ?? targetSeat;
-  const hasApi =
-    Boolean(getSeatApiKey(apiKeySeat)) &&
-    aiPlayer.aiConfig?.model !== "builtin" &&
-    !aiPlayer.aiConfig?.fallbackActive;
-  const waitMs = hasApi ? 260 : 480;
-  await new Promise((r) => setTimeout(r, waitMs));
-  if (token !== loopToken) return;
+  try {
+    const apiKeySeat = aiPlayer.hostConfigSeat ?? targetSeat;
+    const normModel = normalizeGeminiModelId(aiPlayer.aiConfig?.model || "builtin");
+    const hasApi =
+      Boolean(getSeatApiKey(apiKeySeat)) &&
+      normModel !== "builtin" &&
+      !aiPlayer.aiConfig?.fallbackActive;
+    const waitMs = hasApi ? 260 : 480;
+    await new Promise((r) => setTimeout(r, waitMs));
+    if (token !== loopToken) return;
 
-  const personaPrompt = getPersonaPrompt(aiPlayer.aiConfig?.personaId);
-  const decision = await decideAiMove({
-    state: gameState,
-    seatIndex: targetSeat,
-    apiKeySeatIndex: apiKeySeat,
-    baseRulesMd,
-    personaPrompt
-  });
+    const personaPrompt = getPersonaPrompt(aiPlayer.aiConfig?.personaId);
+    decision = await decideAiMove({
+      state: gameState,
+      seatIndex: targetSeat,
+      apiKeySeatIndex: apiKeySeat,
+      baseRulesMd,
+      personaPrompt
+    });
+  } catch (err) {
+    console.warn("Offline AI step error:", err);
+  } finally {
+    thinkingSeat = null;
+  }
 
-  if (token !== loopToken) return;
-  thinkingSeat = null;
+  if (token !== loopToken || !decision) {
+    refreshUI();
+    return;
+  }
 
   if (decision.switchedToBuiltin && aiPlayer.aiConfig) {
     const prevName = aiPlayer.name;
@@ -782,7 +838,7 @@ function stopOnlinePolling() {
   }
 }
 
-function applySyncedRoomSnapshot(room, { triggerLoop = true } = {}) {
+function applySyncedRoomSnapshot(room, { triggerLoop = true, forceLoop = false } = {}) {
   const prevVersion = currentRoom ? Number(currentRoom.version) : -1;
   currentRoom = room;
   isOnlineMode = true;
@@ -824,7 +880,7 @@ function applySyncedRoomSnapshot(room, { triggerLoop = true } = {}) {
     } else {
       if (resModal.open) resModal.close();
       if (endModal.open) endModal.close();
-      if (triggerLoop && versionChanged && !isProcessing) {
+      if (triggerLoop && (versionChanged || forceLoop) && !isProcessing) {
         stepGameLoop(loopToken);
       }
     }
@@ -869,6 +925,18 @@ async function pollOnlineRoomOnce(force = false) {
       }
 
       applySyncedRoomSnapshot(res.room, { triggerLoop: true });
+    } else if (
+      res.status === "ok" &&
+      res.unchanged &&
+      isOnlineHost() &&
+      gameState &&
+      gameState.status === "playing" &&
+      !isProcessing &&
+      thinkingSeat === null &&
+      findNextAiSeat(gameState) !== null
+    ) {
+      // ホスト側でAI手番が止まっていた場合の自動復旧
+      stepGameLoop(loopToken);
     }
   } catch (e) {
     console.warn("Poll error:", e);
@@ -1090,7 +1158,7 @@ async function handleStartOnlineMatch() {
         hostConfigSeat: i,
         aiConfig: {
           provider: "gemini",
-          model: sCfg.model,
+          model: normalizeGeminiModelId(sCfg.model),
           personaId: sCfg.personaId,
           customPrompt: sCfg.customPrompt,
           fallbackActive: false,
@@ -1132,7 +1200,10 @@ async function handleStartOnlineMatch() {
     }
     setLobbyStatus("");
     loopToken += 1;
-    applySyncedRoomSnapshot(res.room, { triggerLoop: true });
+    resetAllSpeechBubbles();
+    resetLlmSessionState();
+    applySyncedRoomSnapshot(res.room, { triggerLoop: true, forceLoop: true });
+    startOnlinePolling();
   } catch (e) {
     setLobbyStatus(`開始エラー: ${e.message}`, true);
   }
@@ -1198,7 +1269,7 @@ async function bootApplication() {
       if (res.status === "ok" && res.room) {
         const alreadyIn = res.room.players.some((p) => p.id === profile.playerId);
         if (alreadyIn) {
-          applySyncedRoomSnapshot(res.room, { triggerLoop: true });
+          applySyncedRoomSnapshot(res.room, { triggerLoop: true, forceLoop: true });
           startOnlinePolling();
           return;
         }
@@ -1325,6 +1396,7 @@ function renderSeatSettingsForm(currentSettings) {
       .join("");
 
     const curProf = getNpcProfile(sCfg.personaId);
+    const curModel = normalizeGeminiModelId(sCfg.model);
     card.innerHTML = `
       <div class="seat-cfg-head">
         <img class="seat-cfg-avatar" id="seat-avatar-preview-${idx}" src="${curProf.avatar}" alt="${curProf.characterName}" style="--npc-accent:${curProf.accentColor}" />
@@ -1334,10 +1406,11 @@ function renderSeatSettingsForm(currentSettings) {
         <label class="field">
           <span>モデル</span>
           <select id="seat-model-${idx}">
-            <option value="builtin" ${sCfg.model === "builtin" ? "selected" : ""}>内蔵AI (API不要)</option>
-            <option value="gemini-4-hydrogen" ${sCfg.model === "gemini-4-hydrogen" ? "selected" : ""}>Gemini 4 Hydrogen</option>
-            <option value="gemini-4-neon" ${sCfg.model === "gemini-4-neon" ? "selected" : ""}>Gemini 4 Neon</option>
-            <option value="gemini-2.5-flash" ${sCfg.model === "gemini-2.5-flash" ? "selected" : ""}>Gemini 2.5 Flash</option>
+            <option value="builtin" ${curModel === "builtin" ? "selected" : ""}>内蔵AI (API不要)</option>
+            <option value="gemini-3.5-flash-lite" ${curModel === "gemini-3.5-flash-lite" ? "selected" : ""}>Gemini 3.5 Flash-Lite (無料・最速)</option>
+            <option value="gemini-3.8-flash" ${curModel === "gemini-3.8-flash" ? "selected" : ""}>Gemini 3.8 Flash (無料・高性能)</option>
+            <option value="gemini-4-hydrogen" ${curModel === "gemini-4-hydrogen" ? "selected" : ""}>Gemini 4 Hydrogen (無料・最新)</option>
+            <option value="gemini-4-neon" ${curModel === "gemini-4-neon" ? "selected" : ""}>Gemini 4 Neon (有料・高精度)</option>
           </select>
         </label>
         <label class="field">
