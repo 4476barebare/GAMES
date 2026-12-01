@@ -219,10 +219,14 @@ function createTileElement(tileId, options = {}) {
 export function updateSelectedTileHighlight(selectedTileId) {
   const handEl = document.getElementById("hand-0");
   if (!handEl) return;
+  const hasSelection = selectedTileId !== null && selectedTileId !== undefined;
   const tiles = handEl.querySelectorAll(".tile");
   for (const el of tiles) {
     const tid = Number(el.dataset.tileId);
-    el.classList.toggle("selected-tile", selectedTileId !== null && tid === selectedTileId);
+    el.classList.toggle("selected-tile", hasSelection && tid === selectedTileId);
+    if (el.classList.contains("drawn")) {
+      el.classList.toggle("highlight-yellow", !hasSelection);
+    }
   }
 }
 
@@ -466,6 +470,10 @@ export function renderGame(state, uiOptions, handlers) {
           const isKuikaeBlocked =
             isHumanDiscardTurn && effectiveForbidden.includes(tileIdToKind(p.drawnTile));
           const canTapDiscard = isHumanDiscardTurn && !isKuikaeBlocked;
+          const hasSelection =
+            isHumanDiscardTurn &&
+            uiOptions.selectedTileId !== null &&
+            uiOptions.selectedTileId !== undefined;
           const isSelected = canTapDiscard && uiOptions.selectedTileId === p.drawnTile;
           handEl.appendChild(
             createTileElement(p.drawnTile, {
@@ -473,7 +481,7 @@ export function renderGame(state, uiOptions, handlers) {
               drawn: true,
               clickable: canTapDiscard || isHumanClaimTurn,
               kuikaeBlocked: isKuikaeBlocked,
-              highlightYellow: true,
+              highlightYellow: !hasSelection,
               selected: isSelected,
               redDora: red,
               clickMode: isHumanClaimTurn ? "pass" : canTapDiscard ? "tap" : null

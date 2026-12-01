@@ -42,7 +42,7 @@ import {
 } from "./npc.js";
 
 const SEAT_NAMES = ["自席（手前）", "下家（右）", "対面（上）", "上家（左）"];
-const POLL_INTERVAL_MS = 2500;
+const POLL_INTERVAL_MS = 1400;
 
 let gameState = null;
 let gameLogs = [];
@@ -66,7 +66,11 @@ let isPollingNow = false;
 let pendingKickTarget = null;
 
 function getViewerSeat() {
-  if (!isOnlineMode || !gameState || !Array.isArray(gameState.players)) return 0;
+  if (!gameState || !Array.isArray(gameState.players)) return 0;
+  if (!isOnlineMode) {
+    const humanIdx = gameState.players.findIndex((p) => p.control === "human");
+    return humanIdx >= 0 ? humanIdx : 0;
+  }
   const profile = getOrCreateOnlineProfile();
   const idx = gameState.players.findIndex((p) => p.id === profile.playerId);
   return idx >= 0 ? idx : 0;
@@ -169,7 +173,7 @@ async function startNewOfflineMatch() {
   gameLogs = [];
 
   const isAiVsAi = settings.matchMode === "ai_vs_ai";
-  const playersCfg = [0, 1, 2, 3].map((idx) => {
+  const rawPlayersCfg = [0, 1, 2, 3].map((idx) => {
     const sCfg = settings.seats[idx];
     if (idx === 0 && !isAiVsAi) {
       return { id: "p0", name: "あなた", control: "human", aiConfig: null };
@@ -178,6 +182,7 @@ async function startNewOfflineMatch() {
       id: `p${idx}`,
       name: buildSeatDisplayName(sCfg),
       control: "ai",
+      hostConfigSeat: idx,
       aiConfig: {
         provider: "gemini",
         model: sCfg.model,
@@ -189,9 +194,15 @@ async function startNewOfflineMatch() {
     };
   });
 
-  gameState = createMatchState({ players: playersCfg });
+  const shuffledPlayers = shuffleArray(rawPlayersCfg);
+  gameState = createMatchState({ players: shuffledPlayers });
+  gameState.players.forEach((pl, idx) => {
+    if (shuffledPlayers[idx].hostConfigSeat !== undefined) {
+      pl.hostConfigSeat = shuffledPlayers[idx].hostConfigSeat;
+    }
+  });
 
-  pushLog(`新規4人半荘を開始（${isAiVsAi ? "AI 4人観戦" : "人間 vs AI 3人"}）`);
+  pushLog(`新規4人半荘を開始（${isAiVsAi ? "AI 4人観戦" : "人間 vs AI 3人"} / 席順ランダム決定）`);
   await localSync.saveState(gameState, gameLogs);
   refreshUI();
   await stepGameLoop(loopToken);
@@ -350,6 +361,165 @@ async function commitOnlineStateMutation(mutatorFn) {
   throw new Error("通信の競合が続いたため操作を反映できませんでした。もう一度お試しください。");
 }
 
+function findNextAiSeat(state) {
+  if (!state || state.status !== "playing") return null;
+  if (state.turn.phase === "discard") {
+    const p = state.players[state.turn.playerIndex];
+    return p && p.control === "ai" ? p.seatIndex : null;
+  }
+  if (state.turn.phase === "claim_check") {
+    for (const s of state.turn.pendingClaims) {
+      if (state.players[s] && state.players[s].control === "ai") {
+        return s;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * オンラインホスト用：連続するAI手番・鳴き判定をローカルでまとめて消化し、
+ * 人間の手番／局終了に到達した時点で1回だけGASへ送信するためのバッチ実行関数
+ */
+async function resolveConsecutiveAiMovesOnState(
+  startState,
+  startLogs,
+  token,
+  { maxSteps = 24, visualStepMs = 110 } = {}
+) {
+  let curState = startState;
+  let curLogs = [...startLogs];
+  let steps = 0;
+
+  while (steps < maxSteps && token === loopToken && curState.status === "playing") {
+    const targetSeat = findNextAiSeat(curState);
+    if (targetSeat === null) break;
+
+    const aiPlayer = curState.players[targetSeat];
+    const apiKeySeat = aiPlayer.hostConfigSeat ?? targetSeat;
+    const personaPrompt = getPersonaPrompt(aiPlayer.aiConfig?.personaId);
+
+    thinkingSeat = targetSeat;
+    if (visualStepMs > 0 && curState.turn.phase === "discard") {
+      gameState = curState;
+      gameLogs = curLogs;
+      refreshUI();
+    }
+
+    const decision = await decideAiMove({
+      state: curState,
+      seatIndex: targetSeat,
+      apiKeySeatIndex: apiKeySeat,
+      baseRulesMd,
+      personaPrompt
+    });
+
+    if (token !== loopToken) {
+      thinkingSeat = null;
+      return { state: curState, logs: curLogs, steps, aborted: true };
+    }
+
+    if (decision.switchedToBuiltin && aiPlayer.aiConfig) {
+      const prevName = aiPlayer.name;
+      aiPlayer.aiConfig.fallbackActive = true;
+      aiPlayer.aiConfig.fallbackReason = decision.switchReason || "API上限到達";
+      aiPlayer.name = getNpcProfile(aiPlayer.aiConfig.personaId).characterName;
+      curLogs.unshift(
+        `⚠️ ${prevName}: ${aiPlayer.aiConfig.fallbackReason}のため、この半荘は内蔵AIへ自動切替しました`
+      );
+      if (curLogs.length > 120) curLogs.length = 120;
+    }
+
+    const actorSnapshot = curState.players[targetSeat];
+    curState = applyAction(curState, targetSeat, decision.actionObj, {
+      thought: decision.thought,
+      talk: decision.talk
+    });
+    if (curState.status === "round_end") {
+      curState.nextRoundReadyIds = [];
+    }
+
+    const logLine = formatActionLog(actorSnapshot, decision.actionObj, {
+      thought: decision.thought,
+      talk: decision.talk
+    });
+    if (logLine) {
+      curLogs.unshift(logLine);
+      if (curLogs.length > 120) curLogs.length = 120;
+    }
+
+    steps += 1;
+
+    // ホスト画面上で連続AIの吹き出しと打牌が視認できるよう軽いテンポで反映（passは即スキップ）
+    if (visualStepMs > 0 && decision.actionObj.action !== "pass") {
+      thinkingSeat = null;
+      gameState = curState;
+      gameLogs = curLogs;
+      renderLogs(gameLogs);
+      refreshUI();
+      if (curState.status === "playing" && findNextAiSeat(curState) !== null) {
+        await new Promise((r) => setTimeout(r, visualStepMs));
+      }
+    }
+  }
+
+  thinkingSeat = null;
+  return { state: curState, logs: curLogs, steps, aborted: false };
+}
+
+async function runOnlineAiBatchCommit(token) {
+  if (!isOnlineMode || !isOnlineHost() || isProcessing || !gameState || gameState.status !== "playing") {
+    return;
+  }
+  if (findNextAiSeat(gameState) === null) return;
+
+  isProcessing = true;
+  try {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (token !== loopToken || !gameState || gameState.status !== "playing") return;
+      if (findNextAiSeat(gameState) === null) return;
+
+      const baseState = structuredClone(gameState);
+      const baseLogs = [...gameLogs];
+      const expectedVersion = Number(currentRoom?.version || baseState.version || 1);
+
+      const batch = await resolveConsecutiveAiMovesOnState(baseState, baseLogs, token, {
+        visualStepMs: attempt === 0 ? 110 : 0
+      });
+      if (batch.aborted || batch.steps === 0) return;
+
+      const res = await gasSync.updateState({
+        roomId: currentRoom.roomId,
+        expectedVersion,
+        gameState: batch.state,
+        logs: batch.logs
+      });
+
+      if (res.status === "ok" && res.room) {
+        applySyncedRoomSnapshot(res.room, { triggerLoop: false });
+        return;
+      }
+
+      if (res.status === "conflict" && res.room) {
+        currentRoom = res.room;
+        if (res.room.gameState) {
+          gameState = res.room.gameState;
+          gameLogs = Array.isArray(res.room.logs) ? res.room.logs : [];
+        }
+        continue;
+      }
+
+      throw new Error(res.message || "AIバッチ同期エラーが発生しました");
+    }
+  } catch (err) {
+    console.warn("Online AI batch failed:", err);
+    await pollOnlineRoomOnce(true);
+  } finally {
+    thinkingSeat = null;
+    isProcessing = false;
+  }
+}
+
 async function handlePlayerAction(seatIndex, actionObj, meta = {}, token = loopToken) {
   if (token !== loopToken) return;
   if (isProcessing || !gameState || gameState.status !== "playing") return;
@@ -372,17 +542,69 @@ async function handlePlayerAction(seatIndex, actionObj, meta = {}, token = loopT
         return;
       }
     } else {
-      await commitOnlineStateMutation((baseState, baseLogs) => {
+      // オンライン対戦：楽観UI即時反映＋ホスト時は続くAI手番も1回のPOSTへまとめて高速同期
+      let committed = false;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (token !== loopToken) return;
+        const baseState = structuredClone(gameState);
+        const baseLogs = [...gameLogs];
+        const expectedVersion = Number(currentRoom?.version || baseState.version || 1);
         const actor = baseState.players[seatIndex];
         if (!actor) throw new Error("対象プレイヤーが見つかりません");
-        const updated = applyAction(baseState, seatIndex, actionObj, meta);
-        if (updated.status === "round_end") {
-          updated.nextRoundReadyIds = [];
+
+        let nextState = applyAction(baseState, seatIndex, actionObj, meta);
+        if (nextState.status === "round_end") {
+          nextState.nextRoundReadyIds = [];
         }
         const logLine = formatActionLog(actor, actionObj, meta);
-        const updatedLogs = logLine ? [logLine, ...baseLogs].slice(0, 120) : baseLogs;
-        return { nextState: updated, nextLogs: updatedLogs };
-      });
+        let nextLogs = logLine ? [logLine, ...baseLogs].slice(0, 120) : baseLogs;
+
+        // 初回は自分の打牌・鳴きを画面へ即時反映（操作レスポンス向上）
+        if (attempt === 0) {
+          gameState = nextState;
+          gameLogs = nextLogs;
+          renderLogs(gameLogs);
+          refreshUI();
+        }
+
+        // ホストなら続けてAIの手番・鳴き判定もローカルで一括消化し、GAS書き込みを1回に集約
+        if (isOnlineHost() && nextState.status === "playing" && findNextAiSeat(nextState) !== null) {
+          const batch = await resolveConsecutiveAiMovesOnState(nextState, nextLogs, token, {
+            visualStepMs: attempt === 0 ? 110 : 0
+          });
+          if (batch.aborted) return;
+          nextState = batch.state;
+          nextLogs = batch.logs;
+        }
+
+        const res = await gasSync.updateState({
+          roomId: currentRoom.roomId,
+          expectedVersion,
+          gameState: nextState,
+          logs: nextLogs
+        });
+
+        if (res.status === "ok" && res.room) {
+          applySyncedRoomSnapshot(res.room, { triggerLoop: false });
+          committed = true;
+          break;
+        }
+
+        if (res.status === "conflict" && res.room) {
+          currentRoom = res.room;
+          if (res.room.gameState) {
+            gameState = res.room.gameState;
+            gameLogs = Array.isArray(res.room.logs) ? res.room.logs : [];
+          }
+          continue;
+        }
+
+        throw new Error(res.message || "サーバー同期エラーが発生しました");
+      }
+
+      if (!committed) {
+        throw new Error("通信の競合が続いたため操作を反映できませんでした。もう一度お試しください。");
+      }
     }
   } catch (err) {
     console.warn("Action failed:", err);
@@ -391,6 +613,7 @@ async function handlePlayerAction(seatIndex, actionObj, meta = {}, token = loopT
       await pollOnlineRoomOnce(true);
     }
   } finally {
+    thinkingSeat = null;
     isProcessing = false;
   }
 
@@ -400,7 +623,7 @@ async function handlePlayerAction(seatIndex, actionObj, meta = {}, token = loopT
 /**
  * 次の手番または鳴き/ロン判定の処理
  * ・人間リーチ中のオートツモ切り（自席のみ実行）
- * ・AI思考実行（オフライン時は全AI、オンライン時はホストのみが全AI席を代行実行）
+ * ・AI思考実行（オフライン時は1手ずつ演出付き、オンライン時はホストが連続AI手番を一括バッチ実行）
  */
 async function stepGameLoop(token) {
   if (token !== loopToken || !gameState || gameState.status !== "playing") return;
@@ -416,7 +639,7 @@ async function stepGameLoop(token) {
       if (!canTsumo) {
         const autoDiscard = legal.find((a) => a.action === "discard");
         if (autoDiscard) {
-          await new Promise((r) => setTimeout(r, 420));
+          await new Promise((r) => setTimeout(r, isOnlineMode ? 180 : 400));
           if (token !== loopToken || gameState.status !== "playing") return;
           await handlePlayerAction(mySeat, autoDiscard, {}, token);
           return;
@@ -430,37 +653,31 @@ async function stepGameLoop(token) {
     }
   }
 
-  // 2. AIプレイヤーの思考実行（オンライン時はホストのみが実行）
-  if (isOnlineMode && !isOnlineHost()) {
+  // 2. AIプレイヤーの思考実行（オンライン時はホストが一括バッチ送信）
+  if (isOnlineMode) {
+    if (!isOnlineHost()) return;
+    if (findNextAiSeat(gameState) !== null) {
+      await runOnlineAiBatchCommit(token);
+      if (token === loopToken && gameState && gameState.status === "playing") {
+        await stepGameLoop(token);
+      }
+    }
     return;
   }
 
-  let targetSeat = null;
-  if (gameState.turn.phase === "discard") {
-    const p = gameState.players[gameState.turn.playerIndex];
-    if (p && p.control === "ai") targetSeat = p.seatIndex;
-  } else if (gameState.turn.phase === "claim_check") {
-    for (const s of gameState.turn.pendingClaims) {
-      if (gameState.players[s] && gameState.players[s].control === "ai") {
-        targetSeat = s;
-        break;
-      }
-    }
-  }
-
+  const targetSeat = findNextAiSeat(gameState);
   if (targetSeat === null) return;
 
   thinkingSeat = targetSeat;
   refreshUI();
 
   const aiPlayer = gameState.players[targetSeat];
-  // オンライン時もオフライン時もホスト側の設定（座席インデックス基準）からAPIキーを参照
-  const apiKeySeat = isOnlineMode ? (aiPlayer.hostConfigSeat ?? targetSeat) : targetSeat;
+  const apiKeySeat = aiPlayer.hostConfigSeat ?? targetSeat;
   const hasApi =
     Boolean(getSeatApiKey(apiKeySeat)) &&
     aiPlayer.aiConfig?.model !== "builtin" &&
     !aiPlayer.aiConfig?.fallbackActive;
-  const waitMs = hasApi ? 260 : 500;
+  const waitMs = hasApi ? 260 : 480;
   await new Promise((r) => setTimeout(r, waitMs));
   if (token !== loopToken) return;
 
@@ -527,11 +744,33 @@ function getInviteUrlForRoom(roomId) {
   }
 }
 
+function shouldSkipOnlinePollNow() {
+  if (!isOnlineMode || !currentRoom) return true;
+  if (document.hidden || isProcessing || thinkingSeat !== null) return true;
+  if (currentRoom.status !== "playing" || !gameState || gameState.status !== "playing") {
+    return false;
+  }
+  const mySeat = getViewerSeat();
+  const self = gameState.players[mySeat];
+  if (!self || self.control !== "human") return false;
+  // 自分の打牌待ち・単独鳴き待ちの間は他端末からの盤面変化がないためポーリングを休止してGAS枠を節約
+  if (gameState.turn.phase === "discard" && gameState.turn.playerIndex === mySeat) {
+    return true;
+  }
+  if (
+    gameState.turn.phase === "claim_check" &&
+    gameState.turn.pendingClaims.length === 1 &&
+    gameState.turn.pendingClaims[0] === mySeat
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function startOnlinePolling() {
   stopOnlinePolling();
   pollTimerId = setInterval(() => {
-    if (!isOnlineMode || !currentRoom) return;
-    if (document.hidden) return; // タブ非表示時はGAS無料枠を節約
+    if (shouldSkipOnlinePollNow()) return;
     pollOnlineRoomOnce(false);
   }, POLL_INTERVAL_MS);
 }

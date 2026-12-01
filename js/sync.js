@@ -17,7 +17,7 @@ import {
 export const GAS_WEBAPP_URL =
   "https://script.google.com/macros/s/AKfycbzIxYlwWFRhobprsZhlGr1zL40dzyVNCD_D2_izPCLsLeKymY0K1JVLKM9gmR6V5LDVLA/exec";
 
-const MIN_GET_ROOM_INTERVAL_MS = 1800;
+const MIN_GET_ROOM_INTERVAL_MS = 950;
 const MIN_LIST_INTERVAL_MS = 4000;
 
 export class LocalSyncAdapter {
@@ -108,7 +108,7 @@ export class GasSyncAdapter {
       return { status: "ok", unchanged: false, room: cRoom, fromCache: true };
     }
 
-    if (!force && now - lastAt < 900 && cachedEntry) {
+    if (!force && now - lastAt < 500 && cachedEntry) {
       return { status: "ok", unchanged: true, room: cachedEntry.room, fromCache: true };
     }
 
